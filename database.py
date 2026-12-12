@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from rebuild import DB_PATH, rebuild
+from rebuild import DB_PATH, apply_pending, rebuild
 
 ROLES = ["Student", "Faculty", "Guest"]
 
@@ -36,9 +36,15 @@ def get_connection():
 
 
 def init_db():
-    """Builds project.db with rebuild.py if it doesn't exist yet."""
+    """Builds project.db with rebuild.py if it doesn't exist yet.
+
+    If it does exist, runs any new migrations (like the rentals tables)
+    without erasing what's already saved.
+    """
     if not DB_PATH.exists():
         rebuild(verbose=False)
+    else:
+        apply_pending(verbose=False)
 
 
 def normalize_id(raw_id):
@@ -369,9 +375,116 @@ def sign_waiver(person_id):
 
 
 # ---------------------------------------------------------------
+# Equipment rentals page
+# ---------------------------------------------------------------
+def get_equipment_overview():
+    """(total equipment, available, checked out, active rentals)"""
+    with closing(get_connection()) as conn:
+        total, available = conn.execute("""
+            SELECT COALESCE(SUM(quantity), 0), COALESCE(SUM(available), 0)
+            FROM equipment_status;
+        """).fetchone()
+        active = conn.execute(
+            "SELECT COUNT(*) FROM rentals WHERE return_time IS NULL;"
+        ).fetchone()[0]
+    return total, available, total - available, active
+
+
+def get_equipment_inventory():
+    """Every item with how many are available (equipment_status view)."""
+    with closing(get_connection()) as conn:
+        return pd.read_sql_query("""
+            SELECT
+                equipment_id  AS "ID",
+                name          AS "Equipment",
+                category      AS "Category",
+                quantity      AS "Quantity",
+                available     AS "Available"
+            FROM equipment_status
+            ORDER BY equipment_id;
+        """, conn)
+
+
+def rent_equipment(person_id, equipment_id, quantity):
+    """Returns (success, message)."""
+    person = get_person(person_id)
+    if person is None:
+        return False, "No one with that ID. Add them on the roster page first."
+
+    with closing(get_connection()) as conn:
+        # BEGIN IMMEDIATE locks the database so two people can't grab
+        # the last item at the same moment.
+        conn.execute("BEGIN IMMEDIATE;")
+        row = conn.execute(
+            "SELECT name, available FROM equipment_status WHERE equipment_id = ?;",
+            (equipment_id,)
+        ).fetchone()
+
+        if row is None:
+            conn.rollback()
+            return False, "That equipment doesn't exist."
+
+        item_name, available = row
+        if quantity > available:
+            conn.rollback()
+            return False, f"Only {available} {item_name} available."
+
+        conn.execute(
+            """
+            INSERT INTO rentals (person_id, equipment_id, quantity, checkout_time)
+            VALUES (?, ?, ?, ?);
+            """,
+            (person_id, equipment_id, quantity, now_local())
+        )
+        conn.commit()
+
+    return True, f"{person['name']} checked out {quantity} × {item_name}."
+
+
+def get_active_rentals():
+    """Rentals not returned yet, oldest first (rentals JOIN people + equipment)."""
+    with closing(get_connection()) as conn:
+        df = pd.read_sql_query("""
+            SELECT
+                r.rental_id      AS "Rental ID",
+                p.name           AS "Borrower",
+                p.person_id      AS "Borrower ID",
+                e.name           AS "Equipment",
+                r.quantity       AS "Quantity",
+                r.checkout_time  AS "Checkout Time"
+            FROM rentals r
+            JOIN people p    ON p.person_id = r.person_id
+            JOIN equipment e ON e.equipment_id = r.equipment_id
+            WHERE r.return_time IS NULL
+            ORDER BY r.checkout_time;
+        """, conn)
+
+    df["Checkout Time"] = _format_time(df["Checkout Time"], "%b %d, %Y - %I:%M %p")
+    return df
+
+
+def return_rental(rental_id):
+    """Returns (success, message)."""
+    with closing(get_connection()) as conn:
+        cur = conn.execute(
+            """
+            UPDATE rentals
+            SET return_time = ?
+            WHERE rental_id = ? AND return_time IS NULL;
+            """,
+            (now_local(), rental_id)
+        )
+        conn.commit()
+
+    if cur.rowcount == 0:
+        return False, "That rental was already returned."
+    return True, "Equipment returned successfully!"
+
+
+# ---------------------------------------------------------------
 # Dataset page: show the tables for the showcase
 # ---------------------------------------------------------------
-TABLES = ["people", "waivers", "visits", "raw_checkins"]
+TABLES = ["people", "waivers", "visits", "equipment", "rentals", "raw_checkins"]
 
 
 def get_table(table_name):

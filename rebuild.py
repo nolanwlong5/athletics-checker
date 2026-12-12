@@ -104,5 +104,43 @@ def rebuild(verbose=True):
     conn.close()
 
 
+def apply_pending(verbose=True):
+    """Runs only the migrations project.db hasn't had yet.
+
+    Unlike rebuild(), this keeps everything already in the database,
+    so new tables can be added without erasing data from the website.
+    """
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA foreign_keys = ON;")
+    applied = {r[0] for r in conn.execute(
+        "SELECT filename FROM schema_migrations;"
+    )}
+
+    files = sorted(p for p in MIGRATIONS.iterdir()
+                   if p.suffix in (".sql", ".py") and p.name[:3].isdigit()
+                   and p.name not in applied)
+
+    for path in files:
+        if verbose:
+            print(f"Running {path.name}")
+            print(f"  Why: {why_line(path)}")
+
+        if path.suffix == ".sql":
+            conn.executescript(path.read_text())
+        else:
+            load_module(path).run(conn, PROJECT_DIR)
+
+        conn.execute(
+            "INSERT INTO schema_migrations (filename, applied_at) VALUES (?, ?);",
+            (path.name, datetime.now().isoformat(timespec="seconds"))
+        )
+        conn.commit()
+
+    if verbose and not files:
+        print("Database is already up to date.")
+
+    conn.close()
+
+
 if __name__ == "__main__":
     rebuild()

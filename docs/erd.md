@@ -6,6 +6,8 @@ Paste the code block below into https://mermaid.live to draw it.
 erDiagram
     PEOPLE ||--o| WAIVERS : "signs (0 or 1)"
     PEOPLE ||--o{ VISITS : "makes (0 or many)"
+    PEOPLE ||--o{ RENTALS : "borrows (0 or many)"
+    EQUIPMENT ||--o{ RENTALS : "is rented in (0 or many)"
 
     PEOPLE {
         TEXT person_id PK "ID number, digits only"
@@ -26,6 +28,22 @@ erDiagram
         TEXT check_out_time "NULL while inside"
         INTEGER auto_closed "1 = no check-out recorded"
     }
+
+    EQUIPMENT {
+        TEXT equipment_id PK "EQ001, EQ002, ..."
+        TEXT name "NOT NULL, UNIQUE"
+        TEXT category
+        INTEGER quantity "how many the gym owns"
+    }
+
+    RENTALS {
+        INTEGER rental_id PK
+        TEXT person_id FK "references PEOPLE"
+        TEXT equipment_id FK "references EQUIPMENT"
+        INTEGER quantity "more than 0"
+        TEXT checkout_time "YYYY-MM-DD HH:MM:SS"
+        TEXT return_time "NULL while checked out"
+    }
 ```
 
 ## How to read it
@@ -38,6 +56,11 @@ erDiagram
 - **people → visits is one-to-many.** Each check-in adds a row. While
   someone is in the gym, `check_out_time` is empty (NULL). A unique index
   makes sure each person has at most one open visit.
+- **rentals connects people and equipment.** Each rental says who
+  borrowed what and how many. While it's out, `return_time` is NULL.
+  How many of an item are available isn't stored: the
+  `equipment_status` view works it out as quantity minus open rentals,
+  so it can never get out of sync.
 
 ## Why three tables instead of one sheet
 
@@ -56,6 +79,7 @@ each fact is stored once: who someone is (people), whether they signed
 | Check In | visits (INSERT / UPDATE), people + waivers to check first |
 | Waiver Management | people LEFT JOIN waivers (anti join) |
 | Attendance History | visits JOIN people |
+| Equipment Rentals | equipment LEFT JOIN rentals (`equipment_status` view), rentals JOIN people + equipment |
 | Our Dataset | every table, plus the raw sheet |
 
 `raw_checkins` is the original sheet loaded as-is. It isn't in the ERD

@@ -2,11 +2,17 @@
 import streamlit as st
 import pandas as pd
 import streamlit.components.v1 as components
-from datetime import datetime
 from styles import load_css
+from database import (
+    init_db, normalize_id, get_person, get_equipment_overview,
+    get_equipment_inventory, rent_equipment, get_active_rentals, return_rental
+)
 
 # Load styling
 st.markdown(load_css(), unsafe_allow_html=True)
+
+# Build project.db / add the rentals tables if they aren't there yet
+init_db()
 
 # Header
 header_col, clock_col = st.columns([3, 1])
@@ -50,75 +56,24 @@ with clock_col:
 
 st.divider()
 
-# Sample equipment inventory
-if "equipment" not in st.session_state:
-    st.session_state.equipment = [
-        {
-            "ID": "EQ001",
-            "Equipment": "Lacrosse Stick",
-            "Category": "Sports Equipment",
-            "Quantity": 10,
-            "Available": 7
-        },
-        {
-            "ID": "EQ002",
-            "Equipment": "Basketball",
-            "Category": "Sports Equipment",
-            "Quantity": 12,
-            "Available": 8
-        },
-        {
-            "ID": "EQ003",
-            "Equipment": "Soccer Ball",
-            "Category": "Sports Equipment",
-            "Quantity": 15,
-            "Available": 10
-        },
-        {
-            "ID": "EQ004",
-            "Equipment": "Resistance Band",
-            "Category": "Fitness Equipment",
-            "Quantity": 8,
-            "Available": 8
-        },
-        {
-            "ID": "EQ005",
-            "Equipment": "Yoga Mat",
-            "Category": "Fitness Equipment",
-            "Quantity": 20,
-            "Available": 15
-        }
-    ]
-
-if "rentals" not in st.session_state:
-    st.session_state.rentals = []
-
 # Overview
 st.subheader("Equipment Overview")
 
-total_items = sum(
-    item["Quantity"] for item in st.session_state.equipment
-)
-
-available_items = sum(
-    item["Available"] for item in st.session_state.equipment
-)
-
-checked_out = total_items - available_items
+total_items, available_items, checked_out, active_rentals = get_equipment_overview()
 
 col1, col2, col3, col4 = st.columns(4)
 
 col1.metric("Total Equipment", total_items)
 col2.metric("Available", available_items)
 col3.metric("Checked Out", checked_out)
-col4.metric("Active Rentals", len(st.session_state.rentals))
+col4.metric("Active Rentals", active_rentals)
 
 st.divider()
 
 # Equipment inventory
 st.subheader("Equipment Inventory")
 
-inventory = pd.DataFrame(st.session_state.equipment)
+inventory = get_equipment_inventory()
 
 st.dataframe(
     inventory,
@@ -128,6 +83,10 @@ st.dataframe(
 
 st.divider()
 
+# Messages from the last button press (shown after the page reloads)
+if "rental_message" in st.session_state:
+    st.success(st.session_state.pop("rental_message"))
+
 # Rental actions
 rental_tab, return_tab = st.tabs(["Check Out Equipment", "Return Equipment"])
 
@@ -136,27 +95,29 @@ with rental_tab:
 
     st.subheader("New Equipment Rental")
 
-    equipment_options = [
-        item["Equipment"]
-        for item in st.session_state.equipment
-        if item["Available"] > 0
-    ]
+    in_stock = inventory[inventory["Available"] > 0]
 
-    if equipment_options:
-
-        borrower = st.text_input(
-            "Student / Staff Name",
-            placeholder="Enter borrower's name"
-        )
+    if not in_stock.empty:
 
         borrower_id = st.text_input(
             "Student / Staff ID",
             placeholder="Enter ID"
         )
 
+        # Look up the name from the roster so it's never typed twice
+        person_id = normalize_id(borrower_id)
+        person = get_person(person_id) if person_id else None
+
+        if borrower_id.strip() and person:
+            st.caption(f"Borrower: **{person['name']}** ({person['role']})")
+        elif borrower_id.strip():
+            st.caption("No one with that ID on the roster yet.")
+
+        equipment_names = dict(zip(in_stock["Equipment"], in_stock["ID"]))
+
         selected_equipment = st.selectbox(
             "Select Equipment",
-            equipment_options
+            list(equipment_names)
         )
 
         quantity = st.number_input(
@@ -168,31 +129,21 @@ with rental_tab:
 
         if st.button("Check Out Equipment", use_container_width=True):
 
-            item = next(
-                item for item in st.session_state.equipment
-                if item["Equipment"] == selected_equipment
-            )
-
-            if not borrower.strip() or not borrower_id.strip():
-                st.error("Please enter the borrower's name and ID.")
-
-            elif quantity > item["Available"]:
-                st.error("Not enough equipment available.")
+            if person_id is None:
+                st.error("Please enter a valid ID number (digits only).")
 
             else:
-                item["Available"] -= quantity
+                ok, message = rent_equipment(
+                    person_id,
+                    equipment_names[selected_equipment],
+                    int(quantity)
+                )
 
-                st.session_state.rentals.append({
-                    "Rental ID": len(st.session_state.rentals) + 1,
-                    "Borrower": borrower.strip(),
-                    "Borrower ID": borrower_id.strip(),
-                    "Equipment": selected_equipment,
-                    "Quantity": quantity,
-                    "Checkout Time": datetime.now()
-                })
-
-                st.success("Equipment checked out successfully!")
-                st.rerun()
+                if ok:
+                    st.session_state.rental_message = message
+                    st.rerun()
+                else:
+                    st.error(message)
 
     else:
         st.info("No equipment is currently available.")
@@ -202,40 +153,38 @@ with return_tab:
 
     st.subheader("Equipment Returns")
 
-    if st.session_state.rentals:
+    rentals_df = get_active_rentals()
 
-        rental_options = [
-            rental["Rental ID"]
-            for rental in st.session_state.rentals
-        ]
+    if not rentals_df.empty:
+
+        labels = {
+            row["Rental ID"]: f'#{row["Rental ID"]} - {row["Borrower"]} - '
+                              f'{row["Quantity"]} × {row["Equipment"]}'
+            for _, row in rentals_df.iterrows()
+        }
 
         selected_rental = st.selectbox(
             "Select Rental",
-            rental_options
+            list(labels),
+            format_func=labels.get
         )
 
-        rental = next(
-            rental for rental in st.session_state.rentals
-            if rental["Rental ID"] == selected_rental
-        )
+        rental = rentals_df[rentals_df["Rental ID"] == selected_rental].iloc[0]
 
         st.write("**Borrower:**", rental["Borrower"])
         st.write("**Equipment:**", rental["Equipment"])
-        st.write("**Quantity:**", rental["Quantity"])
+        st.write("**Quantity:**", int(rental["Quantity"]))
+        st.write("**Checked Out:**", rental["Checkout Time"])
 
         if st.button("Complete Return", use_container_width=True):
 
-            item = next(
-                item for item in st.session_state.equipment
-                if item["Equipment"] == rental["Equipment"]
-            )
+            ok, message = return_rental(int(selected_rental))
 
-            item["Available"] += rental["Quantity"]
-
-            st.session_state.rentals.remove(rental)
-
-            st.success("Equipment returned successfully!")
-            st.rerun()
+            if ok:
+                st.session_state.rental_message = message
+                st.rerun()
+            else:
+                st.error(message)
 
     else:
         st.info("There are no active equipment rentals.")
@@ -245,13 +194,7 @@ st.divider()
 # Active rentals
 st.subheader("Currently Checked Out")
 
-if st.session_state.rentals:
-
-    rentals_df = pd.DataFrame(st.session_state.rentals)
-
-    rentals_df["Checkout Time"] = pd.to_datetime(
-        rentals_df["Checkout Time"]
-    ).dt.strftime("%b %d, %Y - %I:%M %p")
+if not rentals_df.empty:
 
     st.dataframe(
         rentals_df,
